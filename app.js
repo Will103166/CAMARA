@@ -14,9 +14,9 @@ const LOG_HEADERS = ["時間", "地點", "坐標", "天氣", "方位角", "相�
 const SPHERE_LABEL = { front: "前", right: "右", back: "後", left: "左", up: "天頂", down: "地面", x: "補拍" };
 const DEG = Math.PI / 180;
 const SPHERE_ROWS = [
-  { pitch: 0, count: 9, name: "水平" },
-  { pitch: 45, count: 6, name: "抬頭45°" },
-  { pitch: -45, count: 6, name: "低頭45°" },
+  { pitch: 0, count: 12, name: "水平" },
+  { pitch: 45, count: 8, name: "抬頭45°" },
+  { pitch: -45, count: 8, name: "低頭45°" },
 ];
 
 function buildSphereTargets() {
@@ -1634,6 +1634,7 @@ async function captureSphereShot() {
       fovV: Math.round(((2 * Math.atan(sh / 2 / focalPx)) / DEG) * 100) / 100,
       rot: rot ? [...rot.f, ...rot.u].map(round) : null,
       yawFix: Math.round(yawFix * 100) / 100,
+      yawKnown: state.yawKnown === true,
       nomAz: target ? target.az : null,
       nomPitch: target ? target.pitch : null,
     };

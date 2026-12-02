@@ -28,7 +28,7 @@
         <button id="install" class="ghost" type="button" hidden>安裝到主畫面</button>
       </div>
       <p id="gate-note" class="fine">相機與定位會先詢問權限。地點與天氣需要連線，時間以這台裝置為準。</p>
-      <p class="version">版本 1.2.0</p>
+      <p class="version">版本 1.2.1</p>
       <p id="google-gate" class="version" hidden></p>
     </section>
 
@@ -60,7 +60,7 @@
       <div id="sphere" class="sphere" hidden>
         <p id="sphere-hint">原地不動，照畫面上的圓點轉動手機。</p>
         <div class="sphere-bar">
-          <span id="sphere-count">0/23</span>
+          <span id="sphere-count">0/30</span>
           <div class="sphere-progress"><i id="sphere-progress"></i></div>
           <button id="sphere-finish" class="sphere-finish" type="button" disabled>組合全景</button>
         </div>
@@ -125,7 +125,7 @@
         <label class="set-block">
           <span>鏡頭視角（環景） <b id="camera-fov-label">66°</b></span>
           <input id="camera-fov" type="range" min="45" max="95" step="1" value="66">
-          <p class="hint">指照片長邊的視角，一般手機約 66°。畫面上的圓點位置與組合全景都用這個值；接縫對不上時，可在全景頁用「接縫微調」。</p>
+          <p class="hint">指照片長邊的視角，一般手機約 66°。畫面上的圓點位置與組合全景都用這個值。組合時會自動對齊照片。</p>
         </label>
         <label class="set-block">
           <span>字型</span>
@@ -271,10 +271,6 @@
         <button id="pano-map-open" class="chip" type="button">地圖</button>
         <button id="pano-save" class="chip" type="button">下載全景圖</button>
         <button id="pano-rebuild" class="chip" type="button">重新組合</button>
-        <label class="pano-seam">
-          <span>接縫微調</span>
-          <input id="pano-fovscale" type="range" min="0.85" max="1.15" step="0.01" value="1" aria-label="接縫微調">
-        </label>
       </div>
     </section>
   </main>

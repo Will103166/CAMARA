@@ -1042,21 +1042,6 @@ input[type="range"] { accent-color: var(--amber); }
   background: linear-gradient(to top, rgba(0, 0, 0, 0.7), transparent);
 }
 
-.pano-seam {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 0 12px;
-  height: 36px;
-  border-radius: 999px;
-  background: rgba(18, 17, 14, 0.88);
-  font-size: 13px;
-}
-
-.pano-seam input {
-  width: 110px;
-  accent-color: var(--amber);
-}
 
 .leaflet-host {
   flex: 1;
