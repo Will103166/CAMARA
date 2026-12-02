@@ -825,6 +825,21 @@ input[type="range"] { accent-color: var(--amber); }
 
 .log-table a { margin-right: 12px; }
 
+.log-table .select-cell {
+  width: 2.4em;
+  text-align: center;
+}
+
+.log-table input[type="checkbox"] {
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  accent-color: var(--amber);
+  vertical-align: middle;
+}
+
+.log-tools .plain:disabled { opacity: 0.45; }
+
 .linkish {
   border: 0;
   padding: 0;

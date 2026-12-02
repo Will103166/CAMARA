@@ -28,7 +28,7 @@
         <button id="install" class="ghost" type="button" hidden>安裝到主畫面</button>
       </div>
       <p id="gate-note" class="fine">相機與定位會先詢問權限。地點與天氣需要連線，時間以這台裝置為準。</p>
-      <p class="version">版本 1.2.1</p>
+      <p class="version">版本 1.2.2</p>
       <p id="google-gate" class="version" hidden></p>
     </section>
 
@@ -219,6 +219,7 @@
         <button id="log-export" class="plain" type="button">匯出 CSV</button>
         <button id="log-map" class="plain" type="button">地圖</button>
         <button id="log-sync" class="plain" type="button">同步</button>
+        <button id="log-batch-delete" class="plain" type="button" disabled>批次刪除</button>
       </div>
       <p id="log-note" class="hint">今天拍的照片會留在這台裝置上。</p>
       <pre id="log-copybox" class="log-copybox" hidden></pre>
@@ -230,6 +231,7 @@
         <table class="log-table">
           <thead>
             <tr>
+              <th class="select-cell"><input id="log-select-all" type="checkbox" aria-label="全選這些紀錄"></th>
               <th>時間</th>
               <th>地點</th>
               <th>坐標</th>

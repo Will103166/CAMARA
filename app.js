@@ -171,6 +171,8 @@ const ui = {
   googleOrigin: $("google-origin"),
   googleGate: $("google-gate"),
   logSync: $("log-sync"),
+  logBatchDelete: $("log-batch-delete"),
+  logSelectAll: $("log-select-all"),
 };
 
 const state = {
@@ -2829,6 +2831,20 @@ function setLogNote(message) {
   ui.logNote.textContent = message;
 }
 
+// 批次刪除用：目前勾選的紀錄 id。
+const logSelected = new Set();
+
+function updateBatchUi() {
+  const rows = state.logRows || [];
+  const count = logSelected.size;
+  ui.logBatchDelete.disabled = count === 0;
+  ui.logBatchDelete.textContent = count ? `批次刪除（${count}）` : "批次刪除";
+  const selectedInView = rows.filter((record) => logSelected.has(record.id)).length;
+  ui.logSelectAll.checked = rows.length > 0 && selectedInView === rows.length;
+  ui.logSelectAll.indeterminate = selectedInView > 0 && selectedInView < rows.length;
+  ui.logSelectAll.disabled = rows.length === 0;
+}
+
 async function renderLog() {
   ui.logCopybox.hidden = true;
   let records = [];
@@ -2836,6 +2852,8 @@ async function renderLog() {
     records = visibleRecords(await idbAll());
   } catch {
     state.logRows = [];
+    logSelected.clear();
+    updateBatchUi();
     ui.logBody.replaceChildren();
     ui.logEmpty.hidden = false;
     ui.logEmpty.textContent = "紀錄讀取失敗。";
@@ -2843,6 +2861,11 @@ async function renderLog() {
     return;
   }
   state.logRows = records;
+  const existing = new Set(records.map((record) => record.id));
+  for (const id of [...logSelected]) {
+    if (!existing.has(id)) logSelected.delete(id);
+  }
+  updateBatchUi();
   ui.logBody.replaceChildren();
   ui.logEmpty.hidden = records.length > 0;
   ui.logEmpty.textContent = state.logTodayOnly ? "今天還沒有拍攝紀錄。" : "還沒有拍攝紀錄。";
@@ -2852,6 +2875,15 @@ async function renderLog() {
     : `全部 ${records.length} 張。${syncNote}`);
   for (const record of records) {
     const tr = document.createElement("tr");
+    const selectCell = document.createElement("td");
+    selectCell.className = "select-cell";
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.dataset.select = record.id;
+    box.checked = logSelected.has(record.id);
+    box.setAttribute("aria-label", "選取這筆紀錄");
+    selectCell.append(box);
+    tr.append(selectCell);
     const values = rowValues(record);
     values.forEach((value, index) => {
       const td = document.createElement("td");
@@ -3068,6 +3100,7 @@ ui.logBody.addEventListener("click", async (event) => {
   const id = button.dataset.delete;
   try {
     await idbDelete(id);
+    logSelected.delete(id);
     maybeSync();
     if (recordIdFromHash() === id) history.replaceState(null, "", `${location.pathname}${location.search}`);
     ui.logPreview.hidden = true;
@@ -3075,6 +3108,54 @@ ui.logBody.addEventListener("click", async (event) => {
   } catch {
     setLogNote("這筆沒有刪掉。");
   }
+});
+
+ui.logBody.addEventListener("change", (event) => {
+  const box = event.target.closest("[data-select]");
+  if (!box) return;
+  if (box.checked) logSelected.add(box.dataset.select);
+  else logSelected.delete(box.dataset.select);
+  updateBatchUi();
+});
+
+ui.logSelectAll.addEventListener("change", () => {
+  const checked = ui.logSelectAll.checked;
+  for (const record of state.logRows || []) {
+    if (checked) logSelected.add(record.id);
+    else logSelected.delete(record.id);
+  }
+  ui.logBody.querySelectorAll("[data-select]").forEach((box) => {
+    box.checked = checked;
+  });
+  updateBatchUi();
+});
+
+ui.logBatchDelete.addEventListener("click", async () => {
+  const ids = [...logSelected];
+  if (!ids.length) return;
+  const ok = window.confirm(`確定刪除選取的 ${ids.length} 張照片？\n刪除後無法復原；已同步到 Google 的也會一起移除。`);
+  if (!ok) return;
+  ui.logBatchDelete.disabled = true;
+  let done = 0;
+  for (const id of ids) {
+    try {
+      await idbDelete(id);
+      logSelected.delete(id);
+      done += 1;
+    } catch {
+      break;
+    }
+  }
+  if (done) maybeSync();
+  const currentHash = recordIdFromHash();
+  if (currentHash && ids.includes(currentHash)) {
+    history.replaceState(null, "", `${location.pathname}${location.search}`);
+  }
+  ui.logPreview.hidden = true;
+  await renderLog();
+  setLogNote(done === ids.length
+    ? `已刪除 ${done} 張。`
+    : `已刪除 ${done} 張，其餘 ${ids.length - done} 張沒有刪掉，可再試一次。`);
 });
 
 let mapFromLog = false;
