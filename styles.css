@@ -927,7 +927,7 @@ input[type="range"] { accent-color: var(--amber); }
 }
 
 .sphere-bar span {
-  min-width: 3.6em;
+  min-width: 4.8em;
   font-size: 13px;
   font-variant-numeric: tabular-nums;
 }
