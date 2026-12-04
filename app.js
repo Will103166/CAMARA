@@ -14,24 +14,22 @@ const LOG_HEADERS = ["時間", "地點", "坐標", "天氣", "方位角", "相�
 const SPHERE_LABEL = { front: "前", right: "右", back: "後", left: "左", up: "天頂", down: "地面", x: "補拍" };
 const DEG = Math.PI / 180;
 const SPHERE_ROWS = [
-  { pitch: 0, count: 12, name: "水平" },
-  { pitch: 45, count: 8, name: "抬頭45°" },
-  { pitch: -45, count: 8, name: "低頭45°" },
+  { pitch: 0, count: 18, offset: 0, name: "水平" },
+  { pitch: 30, count: 12, offset: 0.5, name: "抬頭30°" },
+  { pitch: 60, count: 8, offset: 0, name: "抬頭60°" },
+  { pitch: -30, count: 12, offset: 0.5, name: "低頭30°" },
+  { pitch: -60, count: 8, offset: 0, name: "低頭60°" },
 ];
 
 function buildSphereTargets() {
   const list = [];
-  const ring = (index) => {
-    const row = SPHERE_ROWS[index];
+  SPHERE_ROWS.forEach((row, index) => {
     for (let i = 0; i < row.count; i += 1) {
-      const az = Math.round((360 / row.count) * i);
+      const az = Math.round((360 / row.count) * (i + (row.offset || 0))) % 360;
       list.push({ id: `r${index}-${i}`, az, pitch: row.pitch, label: `${row.name} 轉${az}°` });
     }
-  };
-  ring(0);
-  ring(1);
+  });
   list.push({ id: "up", az: 0, pitch: 90, label: "天頂（朝天空）" });
-  ring(2);
   list.push({ id: "down", az: 0, pitch: -90, label: "地面（朝腳下）" });
   return list;
 }
@@ -1506,22 +1504,21 @@ function sphereHint() {
   const done = sphereDoneCount();
   const next = sphereNext();
   if (!next) return `${total} 個角度都拍完了，按「組合全景」。也可以再補拍。`;
-  const partial = session.shots >= 2 ? "不用拍完，按「先組合」就能看已拍的部分。" : "";
   if (!state.rot || session.origin == null) {
-    return `沒有方向感應器，依序拍：${next.label}（第 ${done + 1}/${total}），拍完點中間圓圈。${partial}`;
+    return `沒有方向感應器，依序拍：${next.label}（第 ${done + 1}/${total}），拍完點中間圓圈。`;
   }
   const f = state.rot.f;
   const curAz = Math.atan2(f[0], f[1]) / DEG;
   const curPitch = Math.asin(Math.max(-1, Math.min(1, f[2]))) / DEG;
   const angle = angleBetween(f, targetDir(next));
-  if (angle < 7) return `對準了：${next.label}。點中間圓圈拍照。（已拍 ${done}）${partial}`;
+  if (angle < 7) return `對準了：${next.label}。點中間圓圈拍照。（${done}/${total}）`;
   const dAz = wrap180(session.origin + next.az - curAz);
   const dPitch = next.pitch - curPitch;
   const poleTarget = Math.abs(next.pitch) >= 80 || Math.abs(curPitch) > 70;
   if (poleTarget || Math.abs(dPitch) > Math.abs(dAz) * Math.cos(curPitch * DEG)) {
-    return `${dPitch > 0 ? "把手機抬高" : "把手機壓低"} ${Math.round(Math.abs(dPitch))}°，找「${next.label}」的圓點。${partial}`;
+    return `${dPitch > 0 ? "把手機抬高" : "把手機壓低"} ${Math.round(Math.abs(dPitch))}°，找「${next.label}」的圓點。（${done}/${total}）`;
   }
-  return `${dAz > 0 ? "向右轉" : "向左轉"} ${Math.round(Math.abs(dAz))}°，找「${next.label}」的圓點。${partial}`;
+  return `${dAz > 0 ? "向右轉" : "向左轉"} ${Math.round(Math.abs(dAz))}°，找「${next.label}」的圓點。（${done}/${total}）`;
 }
 
 function renderSphere() {
@@ -1549,14 +1546,12 @@ function renderSphere() {
   }
   const done = sphereDoneCount();
   const total = SPHERE_TARGETS.length;
-  const countText = `已拍 ${session.shots}`;
+  const countText = `${done}/${total}`;
   if (ui.sphereCount.textContent !== countText) {
     ui.sphereCount.textContent = countText;
     ui.sphereProgress.style.width = `${Math.round((done / total) * 100)}%`;
   }
-  const ready = session.shots >= 2;
-  ui.sphereFinish.disabled = !ready;
-  ui.sphereFinish.textContent = ready && done < total ? "先組合" : "組合全景";
+  ui.sphereFinish.disabled = session.shots < 2;
 }
 
 function toggleSphere() {
@@ -1581,8 +1576,8 @@ function toggleSphere() {
   state.sphereText = "";
   renderSphere();
   showToast(f
-    ? "照圓點拍。拍 2 張以上就能按「先組合」，不用全部拍完。建議用 1× 不縮放"
-    : "這台沒有方向感應器，依提示順序拍。拍 2 張以上就能先組合");
+    ? "原地不動，照畫面上的圓點轉動手機。圓點進到中間圓圈就點它拍照，建議用 1× 不縮放"
+    : "這台沒有方向感應器，依提示順序拍，拍完點中間圓圈");
 }
 
 function commitSphereShot(targetId) {
@@ -1654,11 +1649,8 @@ async function captureSphereShot() {
     await saveRecord(when, "環景");
     commitSphereShot(targetId);
     const left = SPHERE_TARGETS.length - sphereDoneCount();
-    const taken = state.sphere?.shots || 0;
     showToast(left
-      ? taken >= 2
-        ? `已拍 ${taken} 張。按「先組合」就能看，還有 ${left} 個角度可補`
-        : `已拍「${targetLabel(targetId) || "補拍"}」。再拍 1 張就能先組合`
+      ? `已拍「${targetLabel(targetId) || "補拍"}」。還剩 ${left} 個角度`
       : "全部角度都拍完了，按「組合全景」");
   } catch {
     showToast("這張沒寫成功，請再拍一次");
@@ -1675,10 +1667,13 @@ function finishSphere() {
   const session = state.sphere;
   if (!session) return;
   if (session.shots < 2) {
-    showToast("至少拍 2 張就能先組合");
+    showToast("至少拍 2 張才能組合");
     return;
   }
-  if (typeof openPano === "function") openPano(session.id);
+  const id = session.id;
+  state.sphere = null;
+  renderSphere();
+  if (typeof openPano === "function") openPano(id);
 }
 
 function exifDate(date) {

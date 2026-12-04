@@ -852,41 +852,7 @@ function latestPano(all, spotId) {
 }
 
 function coverageText(coverage) {
-  if (!(coverage < 0.98)) return "";
-  const missing = Math.round((1 - coverage) * 100);
-  if (missing >= 40) return `已組合已拍的部分。大約還有 ${missing}% 沒拍到，空白處之後可以補拍。`;
-  return `有 ${missing}% 沒有照片覆蓋，可再補拍該方向`;
-}
-
-// 沒拍完時，一打開就看向已拍照片的平均方向，而不是正北的空白處。
-function initialView(shots) {
-  const yaw = sessionYawOf(shots);
-  let x = 0;
-  let y = 0;
-  let z = 0;
-  let count = 0;
-  for (const shot of shots) {
-    let forward = null;
-    if (Array.isArray(shot.rot) && shot.rot.length >= 3 && shot.rot.slice(0, 3).every(Number.isFinite)) {
-      const fix = Number.isFinite(yaw) ? yaw : (Number.isFinite(shot.yawFix) ? shot.yawFix : 0);
-      forward = rotateAz(shot.rot.slice(0, 3), fix);
-    } else if (Number.isFinite(shot.nomAz) && Number.isFinite(shot.nomPitch)) {
-      forward = dirVector(shot.nomAz, shot.nomPitch);
-    } else if (Number.isFinite(shot.heading)) {
-      forward = dirVector(shot.heading, Number.isFinite(shot.pitch) ? shot.pitch : 0);
-    }
-    if (!forward) continue;
-    x += forward[0];
-    y += forward[1];
-    z += forward[2];
-    count += 1;
-  }
-  const length = Math.hypot(x, y, z);
-  if (!count || length < 0.15) return { yaw: 0, pitch: 0 };
-  return {
-    yaw: Math.atan2(x, y) / DEG,
-    pitch: Math.asin(panoClamp(z / length, -1, 1)) / DEG,
-  };
+  return coverage < 0.98 ? `有 ${Math.round((1 - coverage) * 100)}% 沒有照片覆蓋，可再補拍該方向` : "";
 }
 
 function panoErrorText(error) {
@@ -938,9 +904,8 @@ async function openPano(spotId, fromHash = false) {
     pano.shotCount = record.shots || shots.length;
     await uploadEquirect(record.blob);
     if (token !== pano.token) return;
-    const view = initialView(shots);
-    pano.yaw = view.yaw;
-    pano.pitch = panoClamp(view.pitch, -89, 89);
+    pano.yaw = 0;
+    pano.pitch = 0;
     pano.fov = 75;
     const note = coverageText(Number(record.coverage ?? 1));
     setPanoStatus(note, note ? 4200 : 0);
@@ -969,9 +934,6 @@ async function rebuildPano() {
     pano.filename = built.record.filename;
     pano.shotCount = built.count;
     await uploadEquirect(pano.blob);
-    const view = initialView(shots);
-    pano.yaw = view.yaw;
-    pano.pitch = panoClamp(view.pitch, -89, 89);
     const note = coverageText(built.coverage);
     setPanoStatus(note || (built.skipped ? `有 ${built.skipped} 張沒有方向資料，沒放進全景` : "組合完成"), 3600);
     requestPanoDraw();
