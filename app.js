@@ -13,23 +13,36 @@ const WEEK_MODES = ["off", "week", "zhou"];
 const LOG_HEADERS = ["時間", "地點", "坐標", "天氣", "方位角", "相機", "照片名稱", "地圖", "超連結"];
 const SPHERE_LABEL = { front: "前", right: "右", back: "後", left: "左", up: "天頂", down: "地面", x: "補拍" };
 const DEG = Math.PI / 180;
+// 水平每 10°。抬頭、低頭越靠近天頂或地面，圓圈越小，張數跟著減少，球面間距仍約 10°–13°。
 const SPHERE_ROWS = [
-  { pitch: 0, count: 18, offset: 0, name: "水平" },
-  { pitch: 30, count: 12, offset: 0.5, name: "抬頭30°" },
-  { pitch: 60, count: 8, offset: 0, name: "抬頭60°" },
-  { pitch: -30, count: 12, offset: 0.5, name: "低頭30°" },
-  { pitch: -60, count: 8, offset: 0, name: "低頭60°" },
+  { pitch: 0, count: 36, name: "水平" },
+  { pitch: 15, count: 30, name: "抬頭15°" },
+  { pitch: 30, count: 24, name: "抬頭30°" },
+  { pitch: 45, count: 24, name: "抬頭45°" },
+  { pitch: 60, count: 18, name: "抬頭60°" },
+  { pitch: 75, count: 12, name: "抬頭75°" },
+  { pitch: -15, count: 30, name: "低頭15°" },
+  { pitch: -30, count: 24, name: "低頭30°" },
+  { pitch: -45, count: 24, name: "低頭45°" },
+  { pitch: -60, count: 18, name: "低頭60°" },
+  { pitch: -75, count: 12, name: "低頭75°" },
 ];
 
 function buildSphereTargets() {
   const list = [];
-  SPHERE_ROWS.forEach((row, index) => {
+  const addRing = (row, index) => {
     for (let i = 0; i < row.count; i += 1) {
-      const az = Math.round((360 / row.count) * (i + (row.offset || 0))) % 360;
+      const az = Math.round((360 / row.count) * i);
       list.push({ id: `r${index}-${i}`, az, pitch: row.pitch, label: `${row.name} 轉${az}°` });
     }
+  };
+  SPHERE_ROWS.forEach((row, index) => {
+    if (row.pitch >= 0) addRing(row, index);
   });
   list.push({ id: "up", az: 0, pitch: 90, label: "天頂（朝天空）" });
+  SPHERE_ROWS.forEach((row, index) => {
+    if (row.pitch < 0) addRing(row, index);
+  });
   list.push({ id: "down", az: 0, pitch: -90, label: "地面（朝腳下）" });
   return list;
 }
