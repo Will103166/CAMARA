@@ -13,19 +13,11 @@ const WEEK_MODES = ["off", "week", "zhou"];
 const LOG_HEADERS = ["時間", "地點", "坐標", "天氣", "方位角", "相機", "照片名稱", "地圖", "超連結"];
 const SPHERE_LABEL = { front: "前", right: "右", back: "後", left: "左", up: "天頂", down: "地面", x: "補拍" };
 const DEG = Math.PI / 180;
-// 水平每 10°。抬頭、低頭越靠近天頂或地面，圓圈越小，張數跟著減少，球面間距仍約 10°–13°。
+// 間距以 1× 鏡頭（直拿約 40°×66°）計算，鏡頭放大會出現縫隙，所以開始環景時會把縮放設回 1×。
 const SPHERE_ROWS = [
-  { pitch: 0, count: 36, name: "水平" },
-  { pitch: 15, count: 30, name: "抬頭15°" },
-  { pitch: 30, count: 24, name: "抬頭30°" },
-  { pitch: 45, count: 24, name: "抬頭45°" },
-  { pitch: 60, count: 18, name: "抬頭60°" },
-  { pitch: 75, count: 12, name: "抬頭75°" },
-  { pitch: -15, count: 30, name: "低頭15°" },
-  { pitch: -30, count: 24, name: "低頭30°" },
-  { pitch: -45, count: 24, name: "低頭45°" },
-  { pitch: -60, count: 18, name: "低頭60°" },
-  { pitch: -75, count: 12, name: "低頭75°" },
+  { pitch: 0, count: 12, name: "水平" },
+  { pitch: 45, count: 8, name: "抬頭45°" },
+  { pitch: -45, count: 8, name: "低頭45°" },
 ];
 
 function buildSphereTargets() {
@@ -1578,6 +1570,7 @@ function toggleSphere() {
     showToast("環景請用後鏡頭，先按翻轉");
     return;
   }
+  setZoom(1);
   const f = state.rot?.f;
   state.sphere = {
     id: crypto.randomUUID?.() || `spot-${Date.now()}`,
@@ -1589,7 +1582,7 @@ function toggleSphere() {
   state.sphereText = "";
   renderSphere();
   showToast(f
-    ? "原地不動，照畫面上的圓點轉動手機。圓點進到中間圓圈就點它拍照，建議用 1× 不縮放"
+    ? "原地不動，照畫面上的圓點轉動手機。圓點進到中間圓圈就點它拍照。縮放已設為 1×，拍攝中請不要放大"
     : "這台沒有方向感應器，依提示順序拍，拍完點中間圓圈");
 }
 
