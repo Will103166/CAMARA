@@ -13,14 +13,14 @@ const WEEK_MODES = ["off", "week", "zhou"];
 const LOG_HEADERS = ["時間", "地點", "坐標", "天氣", "方位角", "相機", "照片名稱", "地圖", "超連結"];
 const SPHERE_LABEL = { front: "前", right: "右", back: "後", left: "左", up: "天頂", down: "地面", x: "補拍" };
 const DEG = Math.PI / 180;
-// 以 1× 鏡頭（直拿約 40°×66°）計算，左右間距約 20°、上下 30°，相鄰照片約重疊一半才合得起來。
+// 以 1× 鏡頭（直拿約 40°×66°）計算，左右間距約 15°、上下 30°，相鄰照片重疊過半，對齊時才有足夠的共同畫面。
 // 鏡頭放大會出現縫隙，所以開始環景時會把縮放設回 1×。
 const SPHERE_ROWS = [
-  { pitch: 0, count: 18, name: "水平" },
-  { pitch: 30, count: 15, name: "抬頭30°" },
-  { pitch: 60, count: 9, name: "抬頭60°" },
-  { pitch: -30, count: 15, name: "低頭30°" },
-  { pitch: -60, count: 9, name: "低頭60°" },
+  { pitch: 0, count: 24, name: "水平" },
+  { pitch: 30, count: 20, name: "抬頭30°" },
+  { pitch: 60, count: 12, name: "抬頭60°" },
+  { pitch: -30, count: 20, name: "低頭30°" },
+  { pitch: -60, count: 12, name: "低頭60°" },
 ];
 
 function buildSphereTargets() {
