@@ -13,7 +13,8 @@ const pui = {
   rebuild: document.getElementById("pano-rebuild"),
 };
 
-const PANO_OPTIONS = { align: true };
+// seamFeather：接縫羽化寬度（以視角邊緣為單位）。越小越接近硬接縫，視差造成的重影越少。
+const PANO_OPTIONS = { align: true, seamFeather: 0.03 };
 const PANO_ALGO = 2;
 const PANO_WIDTH = 2048;
 const COMPOSE_SRC_W = 1024;
@@ -510,11 +511,10 @@ async function prepareItems(shots, sessionYaw) {
   return { items, skipped };
 }
 
-// 把所有照片依各自的姿態加權平均（越靠近照片中心權重越高），合成等距圓柱全景。
-async function composeEquirect(items, width, onProgress) {
+// 等距圓柱每個像素對應的方向向量。
+function panoDirs(width) {
   const height = width / 2;
-  const total = width * height;
-  const dirs = new Float32Array(total * 3);
+  const dirs = new Float32Array(width * height * 3);
   for (let y = 0; y < height; y += 1) {
     const lat = (0.5 - (y + 0.5) / height) * Math.PI;
     const cl = Math.cos(lat);
@@ -527,6 +527,66 @@ async function composeEquirect(items, width, onProgress) {
       dirs[k + 2] = sl;
     }
   }
+  return dirs;
+}
+
+// 把方向投影到照片平面。回傳是否落在照片內，out 會寫入 [px, py, 離邊距離]。
+function projectTo(pose, dx, dy, dz, out) {
+  const { f, r, u, tanH, tanV } = pose;
+  const cz = dx * f[0] + dy * f[1] + dz * f[2];
+  if (cz < 0.05) return false;
+  const px = (dx * r[0] + dy * r[1] + dz * r[2]) / cz / tanH;
+  if (px <= -1 || px >= 1) return false;
+  const py = (dx * u[0] + dy * u[1] + dz * u[2]) / cz / tanV;
+  if (py <= -1 || py >= 1) return false;
+  out[0] = px;
+  out[1] = py;
+  out[2] = 1 - Math.max(Math.abs(px), Math.abs(py));
+  return true;
+}
+
+// 在照片上做雙線性取樣，結果寫入 out[0..2]（0–255）。
+function sampleRgb(data, w, h, px, py, out) {
+  const fx = (px + 1) * 0.5 * (w - 1);
+  const fy = (1 - py) * 0.5 * (h - 1);
+  const x0 = Math.floor(fx);
+  const y0 = Math.floor(fy);
+  const x1 = Math.min(x0 + 1, w - 1);
+  const y1 = Math.min(y0 + 1, h - 1);
+  const tx = fx - x0;
+  const ty = fy - y0;
+  const i00 = (y0 * w + x0) * 4;
+  const i10 = (y0 * w + x1) * 4;
+  const i01 = (y1 * w + x0) * 4;
+  const i11 = (y1 * w + x1) * 4;
+  for (let c = 0; c < 3; c += 1) {
+    const top = data[i00 + c] * (1 - tx) + data[i10 + c] * tx;
+    const bottom = data[i01 + c] * (1 - tx) + data[i11 + c] * tx;
+    out[c] = top * (1 - ty) + bottom * ty;
+  }
+}
+
+// 把所有照片依各自的姿態合成等距圓柱全景：每個像素以最靠近照片中心的那張為主，只在窄接縫處混合。
+// 視差造成的錯位不會被平均成一片重影；接縫寬度由 PANO_OPTIONS.seamFeather 決定（越小越接近硬接縫）。
+async function composeEquirect(items, width, onProgress) {
+  const height = width / 2;
+  const total = width * height;
+  const dirs = panoDirs(width);
+  const proj = new Float32Array(3);
+  const rgb = new Float32Array(3);
+
+  // 第一段：只看幾何，記下每個像素離任一張照片邊緣最遠的距離。
+  const bestEdge = new Float32Array(total).fill(-1);
+  for (const item of items) {
+    for (let p = 0; p < total; p += 1) {
+      const k = p * 3;
+      if (!projectTo(item.pose, dirs[k], dirs[k + 1], dirs[k + 2], proj)) continue;
+      if (proj[2] > bestEdge[p]) bestEdge[p] = proj[2];
+    }
+  }
+
+  // 第二段：只有離該像素最佳照片中心不超過羽化寬度的照片參與混合。
+  const feather = Math.max(1e-3, PANO_OPTIONS.seamFeather);
   const sums = [new Float32Array(total), new Float32Array(total), new Float32Array(total)];
   const sumW = new Float32Array(total);
   for (let index = 0; index < items.length; index += 1) {
@@ -534,47 +594,22 @@ async function composeEquirect(items, width, onProgress) {
     onProgress?.(`${index + 1}/${items.length}`);
     const pix = await readPixels(item.shot.blob, COMPOSE_SRC_W);
     const data = pix.canvas.getContext("2d", { willReadFrequently: true }).getImageData(0, 0, pix.w, pix.h).data;
-    const { f, r, u, tanH, tanV } = item.pose;
-    const iH = 1 / tanH;
-    const iV = 1 / tanV;
     const gain = item.gain;
-    const w = pix.w;
-    const h = pix.h;
     for (let p = 0; p < total; p += 1) {
       const k = p * 3;
-      const dx = dirs[k];
-      const dy = dirs[k + 1];
-      const dz = dirs[k + 2];
-      const cz = dx * f[0] + dy * f[1] + dz * f[2];
-      if (cz < 0.05) continue;
-      const px = ((dx * r[0] + dy * r[1] + dz * r[2]) / cz) * iH;
-      if (px <= -1 || px >= 1) continue;
-      const py = ((dx * u[0] + dy * u[1] + dz * u[2]) / cz) * iV;
-      if (py <= -1 || py >= 1) continue;
-      const edge = 1 - Math.max(Math.abs(px), Math.abs(py));
-      const wt = edge * edge * edge;
-      const fx = (px + 1) * 0.5 * (w - 1);
-      const fy = (1 - py) * 0.5 * (h - 1);
-      const x0 = Math.floor(fx);
-      const y0 = Math.floor(fy);
-      const x1 = Math.min(x0 + 1, w - 1);
-      const y1 = Math.min(y0 + 1, h - 1);
-      const tx = fx - x0;
-      const ty = fy - y0;
-      const i00 = (y0 * w + x0) * 4;
-      const i10 = (y0 * w + x1) * 4;
-      const i01 = (y1 * w + x0) * 4;
-      const i11 = (y1 * w + x1) * 4;
-      for (let c = 0; c < 3; c += 1) {
-        const top = data[i00 + c] * (1 - tx) + data[i10 + c] * tx;
-        const bottom = data[i01 + c] * (1 - tx) + data[i11 + c] * tx;
-        sums[c][p] += wt * gain * (top * (1 - ty) + bottom * ty);
-      }
+      if (!projectTo(item.pose, dirs[k], dirs[k + 1], dirs[k + 2], proj)) continue;
+      const wt = Math.min(1, Math.max(0, (proj[2] - bestEdge[p] + feather) / feather));
+      if (wt <= 0) continue;
+      sampleRgb(data, pix.w, pix.h, proj[0], proj[1], rgb);
+      sums[0][p] += wt * gain * rgb[0];
+      sums[1][p] += wt * gain * rgb[1];
+      sums[2][p] += wt * gain * rgb[2];
       sumW[p] += wt;
     }
     pix.canvas.width = 0;
     await new Promise((resolve) => setTimeout(resolve, 0));
   }
+
   const canvas = document.createElement("canvas");
   canvas.width = width;
   canvas.height = height;
