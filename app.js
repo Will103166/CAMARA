@@ -178,6 +178,7 @@ const ui = {
   googleGate: $("google-gate"),
   logSync: $("log-sync"),
   logBatchDelete: $("log-batch-delete"),
+  logDownloadAll: $("log-download-all"),
   logSelectAll: $("log-select-all"),
 };
 
@@ -2850,6 +2851,179 @@ function updateBatchUi() {
   ui.logSelectAll.checked = rows.length > 0 && selectedInView === rows.length;
   ui.logSelectAll.indeterminate = selectedInView > 0 && selectedInView < rows.length;
   ui.logSelectAll.disabled = rows.length === 0;
+  if (zipJob.file && zipJob.key !== selectionKey()) zipJob.file = null;
+  updateZipUi();
+}
+
+// 打包下載。iOS 只允許在點擊當下開啟分享面板，所以手機上先打包，再點一次儲存。
+const zipJob = { busy: false, file: null, count: 0, key: "" };
+
+function selectionKey() {
+  return [...logSelected].sort().join(",");
+}
+
+function updateZipUi() {
+  if (zipJob.busy) return;
+  ui.logDownloadAll.disabled = false;
+  if (zipJob.file) ui.logDownloadAll.textContent = `儲存 ZIP（${zipJob.count} 張）`;
+  else ui.logDownloadAll.textContent = logSelected.size ? `下載選取（${logSelected.size}）` : "下載全部";
+}
+
+const CRC_TABLE = Uint32Array.from({ length: 256 }, (_, n) => {
+  let c = n;
+  for (let k = 0; k < 8; k += 1) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+  return c >>> 0;
+});
+
+function crc32(bytes) {
+  let c = 0xffffffff;
+  for (let i = 0; i < bytes.length; i += 1) c = CRC_TABLE[(c ^ bytes[i]) & 255] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+// 照片本身已壓縮，ZIP 只做封裝。entries: [{ name, blob, date }]
+async function buildZip(entries, onProgress) {
+  const encoder = new TextEncoder();
+  const body = [];
+  const central = [];
+  let offset = 0;
+  let centralSize = 0;
+  for (let i = 0; i < entries.length; i += 1) {
+    const { name, blob, date } = entries[i];
+    onProgress?.(i + 1, entries.length);
+    const crc = crc32(new Uint8Array(await blob.arrayBuffer()));
+    const nameBytes = encoder.encode(name);
+    const time = (date.getHours() << 11) | (date.getMinutes() << 5) | (date.getSeconds() >> 1);
+    const day = (Math.max(0, date.getFullYear() - 1980) << 9) | ((date.getMonth() + 1) << 5) | date.getDate();
+    // 本機標頭與中央目錄共用的欄位：版本、UTF-8 檔名旗標、不壓縮、時間、CRC、大小、檔名長度。
+    const shared = new DataView(new ArrayBuffer(26));
+    shared.setUint16(0, 20, true);
+    shared.setUint16(2, 0x0800, true);
+    shared.setUint16(6, time, true);
+    shared.setUint16(8, day, true);
+    shared.setUint32(10, crc, true);
+    shared.setUint32(14, blob.size, true);
+    shared.setUint32(18, blob.size, true);
+    shared.setUint16(22, nameBytes.length, true);
+    body.push(new Uint8Array([0x50, 0x4b, 3, 4]), shared.buffer, nameBytes, blob);
+    const tail = new DataView(new ArrayBuffer(14));
+    tail.setUint32(10, offset, true);
+    central.push(new Uint8Array([0x50, 0x4b, 1, 2, 20, 0]), shared.buffer, tail.buffer, nameBytes);
+    offset += 30 + nameBytes.length + blob.size;
+    centralSize += 46 + nameBytes.length;
+    if (offset + centralSize > 0xffffffff) throw new Error("zip-too-large");
+  }
+  const end = new DataView(new ArrayBuffer(22));
+  end.setUint32(0, 0x06054b50, true);
+  end.setUint16(8, entries.length, true);
+  end.setUint16(10, entries.length, true);
+  end.setUint32(12, centralSize, true);
+  end.setUint32(16, offset, true);
+  return new Blob([...body, ...central, end.buffer], { type: "application/zip" });
+}
+
+function zipEntries(records) {
+  const used = new Set();
+  const names = records.map((record) => {
+    const spot = record.spotId || record.panoOf;
+    const folder = spot ? `環景_${String(spot).slice(0, 8)}/` : "";
+    const base = String(record.filename || `${record.id}.jpg`).replace(/[\\/:*?"<>|]/g, "_");
+    const dot = base.lastIndexOf(".") > 0 ? base.lastIndexOf(".") : base.length;
+    let name = folder + base;
+    for (let n = 2; used.has(name); n += 1) name = `${folder}${base.slice(0, dot)}_${n}${base.slice(dot)}`;
+    used.add(name);
+    return name;
+  });
+  const now = new Date();
+  const info = {
+    exportedAt: now.toISOString(),
+    userAgent: navigator.userAgent,
+    cameraFov: settings.cameraFov,
+    photos: records.map((record, i) => ({
+      file: names[i],
+      ...recordMeta(record),
+      yawKnown: record.yawKnown === true,
+      algo: record.algo ?? null,
+      coverage: record.coverage ?? null,
+    })),
+  };
+  return [
+    ...records.map((record, i) => ({ name: names[i], blob: record.blob, date: new Date(record.takenAt) })),
+    { name: "拍攝紀錄.csv", blob: new Blob([csvText(records)]), date: now },
+    { name: "photos.json", blob: new Blob([JSON.stringify(info, null, 2)]), date: now },
+  ];
+}
+
+function downloadFile(file) {
+  const url = URL.createObjectURL(file);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = file.name;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+
+async function saveZip() {
+  const { file, count } = zipJob;
+  if (isMobile() && navigator.canShare?.({ files: [file] })) {
+    try {
+      await navigator.share({ files: [file] });
+    } catch (error) {
+      if (error?.name === "AbortError") return;
+      downloadFile(file);
+    }
+  } else {
+    downloadFile(file);
+  }
+  zipJob.file = null;
+  updateZipUi();
+  setLogNote(`已匯出 ${count} 張照片。`);
+}
+
+// 有勾選就只下載勾選的，否則下載這台裝置上的全部照片（不受「只看今天」影響）。
+async function downloadAll() {
+  if (zipJob.busy) return;
+  if (zipJob.file) {
+    await saveZip();
+    return;
+  }
+  zipJob.busy = true;
+  zipJob.key = selectionKey();
+  const picked = new Set(logSelected);
+  ui.logDownloadAll.disabled = true;
+  ui.logDownloadAll.textContent = "打包中…";
+  try {
+    const wanted = (await idbAll()).filter((record) => record?.takenAt && (!picked.size || picked.has(record.id)));
+    const records = wanted
+      .filter((record) => record.blob)
+      .sort((a, b) => String(a.takenAt).localeCompare(String(b.takenAt)));
+    const missing = wanted.length - records.length;
+    if (!records.length) {
+      setLogNote("這台裝置沒有可下載的照片。");
+      return;
+    }
+    const zip = await buildZip(zipEntries(records), (done, total) => {
+      ui.logDownloadAll.textContent = `打包中 ${done}/${total}`;
+    });
+    const now = new Date();
+    const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}`;
+    zipJob.file = new File([zip], `TimeCam_${stamp}.zip`, { type: "application/zip" });
+    zipJob.count = records.length;
+    const size = Math.max(0.1, zip.size / 1048576).toFixed(1);
+    const missingText = missing ? `另有 ${missing} 筆照片不在這台裝置，沒有放入。` : "";
+    if (isMobile()) setLogNote(`已打包 ${records.length} 張（${size} MB），再點一次「儲存 ZIP」。${missingText}`);
+    else {
+      await saveZip();
+      setLogNote(`已下載 ${records.length} 張（${size} MB）。${missingText}`);
+    }
+  } catch {
+    zipJob.file = null;
+    setLogNote("打包失敗，可能是照片太多。請先勾選一部分再下載。");
+  } finally {
+    zipJob.busy = false;
+    if (zipJob.file && zipJob.key !== selectionKey()) zipJob.file = null;
+    updateZipUi();
+  }
 }
 
 async function renderLog() {
@@ -2932,6 +3106,8 @@ function openLog() {
 }
 
 function closeLog() {
+  zipJob.file = null;
+  updateZipUi();
   ui.log.hidden = true;
   ui.logPreview.hidden = true;
   if (state.logObjectUrl) {
@@ -3101,6 +3277,7 @@ ui.logToday.addEventListener("click", () => {
 });
 ui.logCopy.addEventListener("click", copyLog);
 ui.logExport.addEventListener("click", exportLog);
+ui.logDownloadAll.addEventListener("click", downloadAll);
 ui.logBody.addEventListener("click", async (event) => {
   const button = event.target.closest("[data-delete]");
   if (!button) return;
