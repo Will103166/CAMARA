@@ -15,7 +15,7 @@ const pui = {
 
 // seamFeather：接縫羽化寬度（以視角邊緣為單位）。越小越接近硬接縫，視差造成的重影越少。
 const PANO_OPTIONS = { align: true, seamFeather: 0.03 };
-const PANO_ALGO = 3;
+const PANO_ALGO = 4;
 const PANO_WIDTH = 2048;
 const COMPOSE_SRC_W = 1024;
 const ALIGN_W = 320;
@@ -37,7 +37,7 @@ const ALIGN_GRID_YAW = [-12, -10, -8, -6, -4, -2, 0, 2, 4, 6, 8, 10, 12];
 const ALIGN_STEPS = [1.2, 0.6, 0.3, 0.15];
 const ALIGN_ROUNDS = 6;
 // 鏡頭實際視角常和設定值不同，用照片內容試出最合的比例（1 = 設定值）。
-const SCALE_TRIES = [0.84, 0.88, 0.92, 0.96, 1, 1.04, 1.08, 1.12, 1.16];
+const SCALE_TRIES = [0.88, 0.92, 0.96, 1, 1.04, 1.08, 1.12];
 const SCALE_SAMPLE = 12;
 const SCALE_MIN_GAIN = 0.01;
 const NODE_X = Array.from({ length: ALIGN_GX }, (_, i) => -0.9 + (1.8 * i) / (ALIGN_GX - 1));
@@ -523,11 +523,8 @@ async function prepareItems(shots, sessionYaw) {
     smallCtx.drawImage(pix.canvas, 0, 0, small.width, small.height);
     const data = smallCtx.getImageData(0, 0, small.width, small.height).data;
     const g = new Float32Array(small.width * small.height);
-    let sum = 0;
     for (let i = 0, j = 0; i < g.length; i += 1, j += 4) {
-      const v = (0.2126 * data[j] + 0.7152 * data[j + 1] + 0.0722 * data[j + 2]) / 255;
-      g[i] = v;
-      sum += v;
+      g[i] = (0.2126 * data[j] + 0.7152 * data[j + 1] + 0.0722 * data[j + 2]) / 255;
     }
     // 輕微模糊後再比對，可以減少雜訊，又保留細節。
     const gray = blurGray({ w: small.width, h: small.height, g });
@@ -540,11 +537,12 @@ async function prepareItems(shots, sessionYaw) {
     items.push({
       shot,
       base,
+      tanV0: base.tanV,
+      mesh: null,
       pose: poseWith({ base }, [0, 0, 0]),
       p: [0, 0, 0],
       gray,
       grid,
-      luma: sum / g.length,
       neighbors: [],
       gain: 1,
     });
@@ -552,6 +550,498 @@ async function prepareItems(shots, sessionYaw) {
   return { items, skipped };
 }
 
+// ---- 局部對齊：近距離拍攝時鏡頭會位移（視差），整張旋轉對不齊，改以特徵點配對後做平滑的網格微調 ----
+const MESH_X = 7;
+const MESH_Y = 11;
+// 第一輪找大位移，第二輪在修正後的位置上找得更密。[橫向點數, 直向點數, 搜尋半徑]
+const MATCH_PASSES = [[9, 14, 12], [15, 24, 7]];
+const MATCH_NEIGHBORS = 8;
+const ZOOM_SIGMA = 0.05;
+const ZOOM_RANGE = [0.88, 1.12];
+const MATCH_MIN_NCC = 0.72;
+const LOW_BAND_W = 24;
+
+function halveGray(img) {
+  const w = img.w >> 1;
+  const h = img.h >> 1;
+  const g = new Float32Array(w * h);
+  for (let y = 0; y < h; y += 1) {
+    for (let x = 0; x < w; x += 1) {
+      const i = y * 2 * img.w + x * 2;
+      g[y * w + x] = (img.g[i] + img.g[i + 1] + img.g[i + img.w] + img.g[i + img.w + 1]) / 4;
+    }
+  }
+  return { w, h, g };
+}
+
+function rayOf(pose, x, y) {
+  const a = x * pose.tanH;
+  const b = y * pose.tanV;
+  return [
+    pose.f[0] + pose.r[0] * a + pose.u[0] * b,
+    pose.f[1] + pose.r[1] * a + pose.u[1] * b,
+    pose.f[2] + pose.r[2] * a + pose.u[2] * b,
+  ];
+}
+
+function projectRay(pose, d) {
+  const cz = dot3(d, pose.f);
+  if (cz < 0.05) return null;
+  return [dot3(d, pose.r) / cz / pose.tanH, dot3(d, pose.u) / cz / pose.tanV];
+}
+
+function patchFrom(img, cx, cy, half, m, out) {
+  // m = [xx, xy, yx, yy]：區塊的 1 像素位移對應到影像的位移。
+  let k = 0;
+  for (let v = -half; v <= half; v += 1) {
+    for (let u = -half; u <= half; u += 1) {
+      const fx = panoClamp(cx + m[0] * u + m[1] * v, 0, img.w - 1.001);
+      const fy = panoClamp(cy + m[2] * u + m[3] * v, 0, img.h - 1.001);
+      const x0 = fx | 0;
+      const y0 = fy | 0;
+      const tx = fx - x0;
+      const ty = fy - y0;
+      const i = y0 * img.w + x0;
+      const g = img.g;
+      const top = g[i] + (g[i + 1] - g[i]) * tx;
+      const bottom = g[i + img.w] + (g[i + img.w + 1] - g[i + img.w]) * tx;
+      out[k] = top + (bottom - top) * ty;
+      k += 1;
+    }
+  }
+  return out;
+}
+
+// 在 B 的搜尋窗中找和 A 區塊最像的位置，回傳位移（像素，含次像素）與相似度。
+function searchPatch(imgA, ax, ay, imgB, bx, by, m, half, radius, unique) {
+  const n = 2 * half + 1;
+  const size = n + 2 * radius;
+  const a = patchFrom(imgA, ax, ay, half, [1, 0, 0, 1], new Float32Array(n * n));
+  let sa = 0;
+  let saa = 0;
+  for (const v of a) {
+    sa += v;
+    saa += v * v;
+  }
+  const count = n * n;
+  const varA = saa / count - (sa / count) ** 2;
+  if (varA < 2.5e-4) return null;
+  // 結構張量：直線邊緣只有「垂直於邊」的位移可信，角點則兩個方向都可信。
+  let gxx = 0;
+  let gxy = 0;
+  let gyy = 0;
+  for (let y = 1; y < n - 1; y += 1) {
+    for (let x = 1; x < n - 1; x += 1) {
+      const i = y * n + x;
+      const gx = a[i + 1] - a[i - 1];
+      const gy = a[i + n] - a[i - n];
+      gxx += gx * gx;
+      gxy += gx * gy;
+      gyy += gy * gy;
+    }
+  }
+  const mean = (gxx + gyy) / 2;
+  const spread = Math.hypot((gxx - gyy) / 2, gxy);
+  const weak = Math.max(0, mean - spread) / Math.max(1e-9, mean + spread);
+  const angle = Math.atan2(gxy, (gxx - gyy) / 2) / 2;
+  const axis = [Math.cos(angle), Math.sin(angle)];
+  const b = patchFrom(imgB, bx, by, half + radius, m, new Float32Array(size * size));
+  const span = 2 * radius + 1;
+  const scores = new Float32Array(span * span);
+  let best = -1;
+  let bestRank = -9;
+  let bestAt = 0;
+  let meanB = 0;
+  for (let sy = 0; sy < span; sy += 1) {
+    for (let sx = 0; sx < span; sx += 1) {
+      let sb = 0;
+      let sbb = 0;
+      let sab = 0;
+      for (let y = 0; y < n; y += 1) {
+        let ib = (sy + y) * size + sx;
+        let ia = y * n;
+        for (let x = 0; x < n; x += 1, ib += 1, ia += 1) {
+          const vb = b[ib];
+          sb += vb;
+          sbb += vb * vb;
+          sab += a[ia] * vb;
+        }
+      }
+      const varB = sbb / count - (sb / count) ** 2;
+      const score = varB < 1e-4 ? 0 : (sab / count - (sa * sb) / count / count) / Math.sqrt(varA * varB);
+      scores[sy * span + sx] = score;
+      const rank = score - 0.04 * (((sx - radius) ** 2 + (sy - radius) ** 2) / radius ** 2);
+      if (rank > bestRank) {
+        bestRank = rank;
+        best = score;
+        meanB = sb / count;
+        bestAt = sy * span + sx;
+      }
+    }
+  }
+  const px = bestAt % span;
+  const py = (bestAt / span) | 0;
+  if (px === 0 || py === 0 || px === span - 1 || py === span - 1) return null;
+  if (unique) {
+    // 另一個位置也差不多像（直線邊緣、重複花紋）就不採用。
+    for (let sy = 0; sy < span; sy += 1) {
+      for (let sx = 0; sx < span; sx += 1) {
+        const along = (sx - px) * axis[0] + (sy - py) * axis[1];
+        const side = (sy - py) * axis[0] - (sx - px) * axis[1];
+        if (along * along + weak * side * side > 9 && scores[sy * span + sx] > best - unique) return null;
+      }
+    }
+  }
+  const peak = (l, c, r) => {
+    const d = l - 2 * c + r;
+    return d < -1e-6 ? panoClamp((0.5 * (l - r)) / d, -0.5, 0.5) : 0;
+  };
+  return {
+    dx: px - radius + peak(scores[bestAt - 1], best, scores[bestAt + 1]),
+    dy: py - radius + peak(scores[bestAt - span], best, scores[bestAt + span]),
+    ncc: best,
+    light: Math.log(Math.max(0.02, meanB) / Math.max(0.02, sa / count)),
+    axis,
+    weak,
+  };
+}
+
+function matchPair(A, B, i, k, out, [nodesX, nodesY, radius]) {
+  const toPix = (img, p) => [((p[0] + 1) / 2) * (img.w - 1), ((1 - p[1]) / 2) * (img.h - 1)];
+  const toNorm = (img, x, y) => [(x / (img.w - 1)) * 2 - 1, 1 - (y / (img.h - 1)) * 2];
+  const mapPix = (la, lb, x, y) => {
+    const q = projectRay(B.pose, rayOf(A.pose, ...toNorm(la, x, y)));
+    return q && toPix(lb, q);
+  };
+  const local = (la, lb, x, y) => {
+    const c = mapPix(la, lb, x, y);
+    const r = mapPix(la, lb, x + 4, y);
+    const d = mapPix(la, lb, x, y + 4);
+    return c && r && d ? { c, m: [(r[0] - c[0]) / 4, (d[0] - c[0]) / 4, (r[1] - c[1]) / 4, (d[1] - c[1]) / 4] } : null;
+  };
+  const found = [];
+  for (let gy = 0; gy < nodesY; gy += 1) {
+    for (let gx = 0; gx < nodesX; gx += 1) {
+      const p = [-0.88 + (1.76 * gx) / (nodesX - 1), -0.92 + (1.84 * gy) / (nodesY - 1)];
+      const q = projectRay(B.pose, rayOf(A.pose, p[0], p[1]));
+      if (!q || Math.abs(q[0]) > 1 || Math.abs(q[1]) > 1) continue;
+      const [la, lb] = [A.pyramid[1], B.pyramid[1]];
+      const [cx, cy] = toPix(la, p);
+      const near = local(la, lb, cx, cy);
+      if (!near) continue;
+      const coarse = searchPatch(la, cx, cy, lb, near.c[0], near.c[1], near.m, 5, radius, 0.05);
+      if (!coarse || coarse.ncc < 0.6) continue;
+      const move = (n, s) => [n.c[0] + n.m[0] * s.dx + n.m[1] * s.dy, n.c[1] + n.m[2] * s.dx + n.m[3] * s.dy];
+      const hit = toNorm(lb, ...move(near, coarse));
+      const [fa, fb] = [A.pyramid[0], B.pyramid[0]];
+      const [ax, ay] = toPix(fa, p);
+      const fineNear = local(fa, fb, ax, ay);
+      if (!fineNear) continue;
+      fineNear.c = toPix(fb, hit);
+      const fine = searchPatch(fa, ax, ay, fb, fineNear.c[0], fineNear.c[1], fineNear.m, 9, 5, 0);
+      if (!fine || fine.ncc < MATCH_MIN_NCC) continue;
+      const b = toNorm(fb, ...move(fineNear, fine));
+      if (Math.abs(b[0]) > 0.97 || Math.abs(b[1]) > 0.97) continue;
+      found.push({ i, k, a: p, b, w: (fine.ncc - 0.6) / 0.4, light: fine.light, axis: fine.axis, weak: fine.weak, flow: [b[0] - q[0], b[1] - q[1]] });
+    }
+  }
+  // 位移和周圍的配對差太多，多半是配錯。
+  const aspect = B.pose.tanV / B.pose.tanH;
+  for (const m of found) {
+    const near = found
+      .filter((o) => o !== m)
+      .map((o) => ({ o, d: Math.hypot(o.a[0] - m.a[0], (o.a[1] - m.a[1]) * aspect) }))
+      .sort((x, y) => x.d - y.d)
+      .slice(0, 6);
+    if (near.length < 3) continue;
+    const mid = (axis) => near.map((x) => x.o.flow[axis]).sort((x, y) => x - y)[near.length >> 1];
+    if (Math.hypot(m.flow[0] - mid(0), (m.flow[1] - mid(1)) * aspect) < 0.12) out.push(m);
+  }
+}
+
+function unitRay(pose, p) {
+  const v = rayOf(pose, p[0], p[1]);
+  const length = Math.hypot(v[0], v[1], v[2]);
+  return { d: [v[0] / length, v[1] / length, v[2] / length], length };
+}
+
+// 每組配對的兩個量測方向（切線向量）與權重：第一個垂直於邊緣，第二個沿著邊緣。
+function matchAxes(pose, ray, m) {
+  const t1 = normalize3(pose.r.map((r, c) => r * m.axis[0] - pose.u[c] * m.axis[1]));
+  const along = dot3(t1, ray.d);
+  const a = normalize3(t1.map((v, c) => v - ray.d[c] * along));
+  return [[a, 1], [cross3(ray.d, a), Math.min(1, m.weak * 2)]];
+}
+
+function solveDense(A, b, n) {
+  for (let c = 0; c < n; c += 1) {
+    const pivot = A[c * n + c] || 1e-12;
+    for (let r = c + 1; r < n; r += 1) {
+      const t = A[r * n + c] / pivot;
+      if (!t) continue;
+      for (let k = c; k < n; k += 1) A[r * n + k] -= t * A[c * n + k];
+      b[r] -= t * b[c];
+    }
+  }
+  for (let r = n - 1; r >= 0; r -= 1) {
+    let s = b[r];
+    for (let k = r + 1; k < n; k += 1) s -= A[r * n + k] * b[k];
+    b[r] = s / (A[r * n + r] || 1e-12);
+  }
+  return b;
+}
+
+// 目前姿態相對於感應器姿態的旋轉向量（小角度）。
+function driftOf(item) {
+  const sum = [0, 0, 0];
+  for (const key of ["f", "u", "r"]) cross3(item.base[key], item.pose[key]).forEach((v, c) => { sum[c] += v / 2; });
+  return sum;
+}
+
+// 由所有配對一次解出每張照片的旋轉與共同的視角比例，誤差平均分攤，不會一張張累積。
+// 必須以感應器角度與設定視角為準：只看配對的話，把整體縮小也能降低誤差，拍滿一圈時就會留下缺口。
+function solveRotations(items, matches) {
+  const n = items.length * 3 + 1;
+  const priorW = [1 / (1.2 * DEG) ** 2, 1 / (1.2 * DEG) ** 2, 1 / (3 * DEG) ** 2];
+  const share = Math.min(1, (10 * items.length) / matches.length);
+  const zoomOf = () => items[0].pose.tanV / items[0].tanV0;
+  for (let round = 0; round < 6; round += 1) {
+    const A = new Float64Array(n * n);
+    const g = new Float64Array(n);
+    for (const m of matches) {
+      const [pi, pk] = [items[m.i].pose, items[m.k].pose];
+      const [ri, rk] = [unitRay(pi, m.a), unitRay(pk, m.b)];
+      const e = [ri.d[0] - rk.d[0], ri.d[1] - rk.d[1], ri.d[2] - rk.d[2]];
+      const axes = matchAxes(pi, ri, m);
+      const size = Math.hypot(...axes.map(([t, tw]) => tw * dot3(e, t)));
+      const w = (share * m.w * Math.min(1, DEG / Math.max(size, 1e-9))) / (0.7 * DEG) ** 2;
+      const grow = (ray, pose) => {
+        const t = pose.f.map((f, c) => ray.d[c] - f / ray.length);
+        const along = dot3(t, ray.d);
+        return t.map((v, c) => v - ray.d[c] * along);
+      };
+      const [si, sk] = [grow(ri, pi), grow(rk, pk)];
+      const cross = (d) => [[0, d[2], -d[1]], [-d[2], 0, d[0]], [d[1], -d[0], 0]];
+      const [ci, ck] = [cross(ri.d), cross(rk.d)];
+      const at = [m.i * 3, m.i * 3 + 1, m.i * 3 + 2, m.k * 3, m.k * 3 + 1, m.k * 3 + 2, n - 1];
+      const J3 = [0, 1, 2].map((c) => [ci[c][0], ci[c][1], ci[c][2], -ck[c][0], -ck[c][1], -ck[c][2], si[c] - sk[c]]);
+      for (const [t, tw] of axes) {
+        const J = J3[0].map((_, x) => t[0] * J3[0][x] + t[1] * J3[1][x] + t[2] * J3[2][x]);
+        const err = dot3(e, t);
+        const wt = w * tw * tw;
+        for (let x = 0; x < 7; x += 1) {
+          g[at[x]] -= wt * J[x] * err;
+          for (let y = 0; y < 7; y += 1) A[at[x] * n + at[y]] += wt * J[x] * J[y];
+        }
+      }
+    }
+    items.forEach((item, j) => {
+      driftOf(item).forEach((drift, c) => {
+        A[(j * 3 + c) * (n + 1)] += priorW[c];
+        g[j * 3 + c] -= priorW[c] * drift;
+      });
+    });
+    const zoomW = items.length / ZOOM_SIGMA ** 2;
+    A[n * n - 1] += zoomW;
+    g[n - 1] -= zoomW * Math.log(zoomOf());
+    const step = solveDense(A, g, n);
+    const grow = panoClamp(zoomOf() * Math.exp(step[n - 1]), ZOOM_RANGE[0], ZOOM_RANGE[1]) / zoomOf();
+    items.forEach((item, j) => {
+      const w = [step[j * 3], step[j * 3 + 1], step[j * 3 + 2]];
+      const angle = Math.hypot(...w);
+      let { f, u } = item.pose;
+      if (angle > 1e-9) {
+        const axis = w.map((v) => v / angle);
+        f = normalize3(rotVec(f, axis, angle));
+        u = rotVec(u, axis, angle);
+        const along = dot3(u, f);
+        u = normalize3(u.map((v, c) => v - f[c] * along));
+      }
+      item.pose = { f, u, r: cross3(f, u), tanH: item.pose.tanH * grow, tanV: item.pose.tanV * grow };
+    });
+  }
+}
+
+function meshWeights(x, y) {
+  const gx = panoClamp(((x + 1) / 2) * (MESH_X - 1), 0, MESH_X - 1.0001);
+  const gy = panoClamp(((y + 1) / 2) * (MESH_Y - 1), 0, MESH_Y - 1.0001);
+  const x0 = gx | 0;
+  const y0 = gy | 0;
+  const tx = gx - x0;
+  const ty = gy - y0;
+  const i = y0 * MESH_X + x0;
+  return [[i, (1 - tx) * (1 - ty)], [i + 1, tx * (1 - ty)], [i + MESH_X, (1 - tx) * ty], [i + MESH_X + 1, tx * ty]];
+}
+
+// 解出每張照片的平滑網格位移，讓配對點落在同一個方向（以共軛梯度法解最小平方）。
+function solveMeshes(items, matches) {
+  const nodes = MESH_X * MESH_Y;
+  const n = items.length * nodes * 2;
+  const x = new Float64Array(n);
+  const rows = [];
+  for (const m of matches) {
+    const [pi, pk] = [items[m.i].pose, items[m.k].pose];
+    const [ri, rk] = [unitRay(pi, m.a), unitRay(pk, m.b)];
+    const pair = [];
+    for (const [t, tw] of matchAxes(pi, ri, m)) {
+      const idx = [];
+      const val = [];
+      for (const [j, pose, ray, p, sign] of [[m.i, pi, ri, m.a, 1], [m.k, pk, rk, m.b, -1]]) {
+        const td = dot3(t, ray.d);
+        const jx = (sign * pose.tanH * (dot3(t, pose.r) - td * dot3(ray.d, pose.r))) / ray.length;
+        const jy = (sign * pose.tanV * (dot3(t, pose.u) - td * dot3(ray.d, pose.u))) / ray.length;
+        for (const [node, w] of meshWeights(p[0], p[1])) {
+          const at = (j * nodes + node) * 2;
+          idx.push(at, at + 1);
+          val.push(tw * jx * w, tw * jy * w);
+        }
+      }
+      pair.push({ idx, val, rhs: -tw * (dot3(t, ri.d) - dot3(t, rk.d)), w: 0 });
+    }
+    rows.push({ pair, base: m.w / (0.12 * DEG) ** 2 });
+  }
+  const smooth = [];
+  const diag = new Float64Array(n);
+  items.forEach((item, j) => {
+    const scale = [item.pose.tanH, item.pose.tanV];
+    for (let node = 0; node < nodes; node += 1) {
+      const gx = node % MESH_X;
+      const gy = (node / MESH_X) | 0;
+      for (let c = 0; c < 2; c += 1) {
+        const at = (j * nodes + node) * 2 + c;
+        diag[at] = scale[c] ** 2 / (5 * DEG) ** 2;
+        const w = scale[c] ** 2 / (0.45 * DEG) ** 2;
+        if (gx < MESH_X - 1) smooth.push([at, at + 2, w]);
+        if (gy < MESH_Y - 1) smooth.push([at, at + MESH_X * 2, w]);
+      }
+    }
+  });
+  const value = (row, v) => {
+    let s = 0;
+    for (let q = 0; q < row.idx.length; q += 1) s += row.val[q] * v[row.idx[q]];
+    return s;
+  };
+  const apply = (v, out) => {
+    for (let q = 0; q < n; q += 1) out[q] = diag[q] * v[q];
+    for (const [a, b, w] of smooth) {
+      const d = w * (v[a] - v[b]);
+      out[a] += d;
+      out[b] -= d;
+    }
+    for (const { pair } of rows) {
+      for (const row of pair) {
+        const s = row.w * value(row, v);
+        for (let q = 0; q < row.idx.length; q += 1) out[row.idx[q]] += s * row.val[q];
+      }
+    }
+    return out;
+  };
+  for (let round = 0; round < 4; round += 1) {
+    const r = new Float64Array(n);
+    for (const { pair, base } of rows) {
+      const left = Math.hypot(value(pair[0], x) - pair[0].rhs, value(pair[1], x) - pair[1].rhs);
+      const w = base * Math.min(1, (0.35 * DEG) / Math.max(left, 1e-9));
+      for (const row of pair) {
+        row.w = w;
+        for (let q = 0; q < row.idx.length; q += 1) r[row.idx[q]] += w * row.rhs * row.val[q];
+      }
+    }
+    const Ap = apply(x, new Float64Array(n));
+    for (let q = 0; q < n; q += 1) r[q] -= Ap[q];
+    const p = r.slice();
+    let rr = r.reduce((s, v) => s + v * v, 0);
+    const stop = rr * 1e-8;
+    for (let step = 0; step < 150 && rr > stop && rr > 1e-20; step += 1) {
+      apply(p, Ap);
+      let pAp = 0;
+      for (let q = 0; q < n; q += 1) pAp += p[q] * Ap[q];
+      const alpha = rr / pAp;
+      let next = 0;
+      for (let q = 0; q < n; q += 1) {
+        x[q] += alpha * p[q];
+        r[q] -= alpha * Ap[q];
+        next += r[q] * r[q];
+      }
+      const beta = next / rr;
+      rr = next;
+      for (let q = 0; q < n; q += 1) p[q] = r[q] + beta * p[q];
+    }
+  }
+  items.forEach((item, j) => { item.mesh = Float32Array.from(x.subarray(j * nodes * 2, (j + 1) * nodes * 2)); });
+}
+
+async function refineByMatches(items, onProgress) {
+  for (const item of items) item.pyramid = [item.gray, halveGray(halveGray(item.gray))];
+  let matches = [];
+  for (let pass = 0; pass < MATCH_PASSES.length; pass += 1) {
+    linkNeighbors(items);
+    const near = items.map((item) => item.neighbors.slice(0, MATCH_NEIGHBORS).map((o) => o.k));
+    matches = [];
+    for (let i = 0; i < items.length; i += 1) {
+      onProgress?.(`比對特徵 ${i + 1}/${items.length}（第 ${pass + 1}/${MATCH_PASSES.length} 輪）`);
+      await yieldToUi();
+      for (const k of near[i]) {
+        if (k > i || !near[k].includes(i)) matchPair(items[i], items[k], i, k, matches, MATCH_PASSES[pass]);
+      }
+    }
+    if (matches.length >= 6) solveRotations(items, matches);
+  }
+  for (const item of items) item.pyramid = null;
+  if (matches.length >= 6) solveMeshes(items, matches);
+  solveGains(items, matches);
+}
+
+// 投影到照片平面後，再扣掉網格位移，得到實際取樣位置。out = [px, py, 離邊距離]。
+function projectWarped(item, dx, dy, dz, out) {
+  const { f, r, u, tanH, tanV } = item.pose;
+  const cz = dx * f[0] + dy * f[1] + dz * f[2];
+  if (cz < 0.05) return false;
+  const qx = (dx * r[0] + dy * r[1] + dz * r[2]) / cz / tanH;
+  if (qx <= -1.3 || qx >= 1.3) return false;
+  const qy = (dx * u[0] + dy * u[1] + dz * u[2]) / cz / tanV;
+  if (qy <= -1.3 || qy >= 1.3) return false;
+  let px = qx;
+  let py = qy;
+  const mesh = item.mesh;
+  if (mesh) {
+    for (let round = 0; round < 3; round += 1) {
+      const gx = panoClamp(((px + 1) / 2) * (MESH_X - 1), 0, MESH_X - 1.0001);
+      const gy = panoClamp(((py + 1) / 2) * (MESH_Y - 1), 0, MESH_Y - 1.0001);
+      const x0 = gx | 0;
+      const y0 = gy | 0;
+      const tx = gx - x0;
+      const ty = gy - y0;
+      const i = (y0 * MESH_X + x0) * 2;
+      const j = i + MESH_X * 2;
+      const mx = (mesh[i] * (1 - tx) + mesh[i + 2] * tx) * (1 - ty) + (mesh[j] * (1 - tx) + mesh[j + 2] * tx) * ty;
+      const my = (mesh[i + 1] * (1 - tx) + mesh[i + 3] * tx) * (1 - ty) + (mesh[j + 1] * (1 - tx) + mesh[j + 3] * tx) * ty;
+      px = qx - mx;
+      py = qy - my;
+    }
+  }
+  if (px <= -1 || px >= 1 || py <= -1 || py >= 1) return false;
+  out[0] = px;
+  out[1] = py;
+  out[2] = 1 - Math.max(Math.abs(px), Math.abs(py));
+  return true;
+}
+
+// 由配對到的同一特徵比較亮度，解出每張照片的曝光倍率。不能用整張平均，否則拍到黑色螢幕的那張會被錯誤調亮。
+function solveGains(items, matches) {
+  const logs = new Float64Array(items.length);
+  for (let round = 0; round < 80; round += 1) {
+    const sum = new Float64Array(items.length);
+    const weight = new Float64Array(items.length).fill(3);
+    for (const m of matches) {
+      sum[m.i] += m.w * (logs[m.k] + m.light);
+      sum[m.k] += m.w * (logs[m.i] - m.light);
+      weight[m.i] += m.w;
+      weight[m.k] += m.w;
+    }
+    for (let j = 0; j < items.length; j += 1) logs[j] = (logs[j] + sum[j] / weight[j]) / 2;
+  }
+  items.forEach((item, j) => { item.gain = panoClamp(Math.exp(logs[j]), 0.7, 1.4); });
+}
 // 等距圓柱每個像素對應的方向向量。
 function panoDirs(width) {
   const height = width / 2;
@@ -569,21 +1059,6 @@ function panoDirs(width) {
     }
   }
   return dirs;
-}
-
-// 把方向投影到照片平面。回傳是否落在照片內，out 會寫入 [px, py, 離邊距離]。
-function projectTo(pose, dx, dy, dz, out) {
-  const { f, r, u, tanH, tanV } = pose;
-  const cz = dx * f[0] + dy * f[1] + dz * f[2];
-  if (cz < 0.05) return false;
-  const px = (dx * r[0] + dy * r[1] + dz * r[2]) / cz / tanH;
-  if (px <= -1 || px >= 1) return false;
-  const py = (dx * u[0] + dy * u[1] + dz * u[2]) / cz / tanV;
-  if (py <= -1 || py >= 1) return false;
-  out[0] = px;
-  out[1] = py;
-  out[2] = 1 - Math.max(Math.abs(px), Math.abs(py));
-  return true;
 }
 
 // 在照片上做雙線性取樣，結果寫入 out[0..2]（0–255）。
@@ -621,7 +1096,7 @@ async function composeEquirect(items, width, onProgress) {
   for (const item of items) {
     for (let p = 0; p < total; p += 1) {
       const k = p * 3;
-      if (!projectTo(item.pose, dirs[k], dirs[k + 1], dirs[k + 2], proj)) continue;
+      if (!projectWarped(item, dirs[k], dirs[k + 1], dirs[k + 2], proj)) continue;
       if (proj[2] > bestEdge[p]) bestEdge[p] = proj[2];
     }
   }
@@ -630,21 +1105,38 @@ async function composeEquirect(items, width, onProgress) {
   const feather = Math.max(1e-3, PANO_OPTIONS.seamFeather);
   const sums = [new Float32Array(total), new Float32Array(total), new Float32Array(total)];
   const sumW = new Float32Array(total);
+  // 大範圍明暗另外以寬漸層混合，接縫兩側的亮度才不會有明顯界線；細節仍走窄接縫，避免重影。
+  const lows = [new Float32Array(total), new Float32Array(total), new Float32Array(total)];
+  const lowW = new Float32Array(total);
+  const low = new Float32Array(3);
   for (let index = 0; index < items.length; index += 1) {
     const item = items[index];
     onProgress?.(`${index + 1}/${items.length}`);
     const pix = await readPixels(item.shot.blob, COMPOSE_SRC_W);
     const data = pix.canvas.getContext("2d", { willReadFrequently: true }).getImageData(0, 0, pix.w, pix.h).data;
     const gain = item.gain;
+    const tiny = document.createElement("canvas");
+    tiny.width = LOW_BAND_W;
+    tiny.height = Math.max(2, Math.round((LOW_BAND_W * pix.h) / pix.w));
+    const tinyCtx = tiny.getContext("2d", { willReadFrequently: true });
+    tinyCtx.imageSmoothingQuality = "high";
+    tinyCtx.drawImage(pix.canvas, 0, 0, tiny.width, tiny.height);
+    const tinyData = tinyCtx.getImageData(0, 0, tiny.width, tiny.height).data;
     for (let p = 0; p < total; p += 1) {
       const k = p * 3;
-      if (!projectTo(item.pose, dirs[k], dirs[k + 1], dirs[k + 2], proj)) continue;
+      if (!projectWarped(item, dirs[k], dirs[k + 1], dirs[k + 2], proj)) continue;
+      sampleRgb(tinyData, tiny.width, tiny.height, proj[0], proj[1], low);
+      const wide = proj[2] * proj[2] + 1e-5;
+      lows[0][p] += wide * gain * low[0];
+      lows[1][p] += wide * gain * low[1];
+      lows[2][p] += wide * gain * low[2];
+      lowW[p] += wide;
       const wt = Math.min(1, Math.max(0, (proj[2] - bestEdge[p] + feather) / feather));
       if (wt <= 0) continue;
       sampleRgb(data, pix.w, pix.h, proj[0], proj[1], rgb);
-      sums[0][p] += wt * gain * rgb[0];
-      sums[1][p] += wt * gain * rgb[1];
-      sums[2][p] += wt * gain * rgb[2];
+      sums[0][p] += wt * gain * (rgb[0] - low[0]);
+      sums[1][p] += wt * gain * (rgb[1] - low[1]);
+      sums[2][p] += wt * gain * (rgb[2] - low[2]);
       sumW[p] += wt;
     }
     pix.canvas.width = 0;
@@ -662,9 +1154,9 @@ async function composeEquirect(items, width, onProgress) {
     const k = p * 4;
     const wsum = sumW[p];
     if (wsum > 1e-6) {
-      o[k] = sums[0][p] / wsum;
-      o[k + 1] = sums[1][p] / wsum;
-      o[k + 2] = sums[2][p] / wsum;
+      o[k] = sums[0][p] / wsum + lows[0][p] / lowW[p];
+      o[k + 1] = sums[1][p] / wsum + lows[1][p] / lowW[p];
+      o[k + 2] = sums[2][p] / wsum + lows[2][p] / lowW[p];
       covered += 1;
     } else {
       o[k] = 28;
@@ -718,9 +1210,8 @@ async function buildPano(spotId, shots) {
   if (PANO_OPTIONS.align && items.length > 1) {
     setPanoStatus("對齊照片…");
     await alignItems(items, (text) => setPanoStatus(`對齊照片… ${text}`));
+    await refineByMatches(items, (text) => setPanoStatus(`對齊照片… ${text}`));
   }
-  const meanLuma = items.reduce((sum, item) => sum + item.luma, 0) / items.length;
-  for (const item of items) item.gain = panoClamp(meanLuma / Math.max(0.02, item.luma), 0.85, 1.18);
   const result = await composeEquirect(items, PANO_WIDTH, (text) => setPanoStatus(`組合中… ${text}`));
   let blob = await new Promise((resolve, reject) => {
     result.canvas.toBlob((value) => (value ? resolve(value) : reject(new Error("blob"))), "image/jpeg", 0.9);

@@ -1,4 +1,4 @@
-const CACHE = "time-cam-v17";
+const CACHE = "time-cam-v18";
 const ASSETS = [
   "./",
   "./index.html",
