@@ -15,21 +15,31 @@ const pui = {
 
 // seamFeather：接縫羽化寬度（以視角邊緣為單位）。越小越接近硬接縫，視差造成的重影越少。
 const PANO_OPTIONS = { align: true, seamFeather: 0.03 };
-const PANO_ALGO = 2;
+const PANO_ALGO = 3;
 const PANO_WIDTH = 2048;
 const COMPOSE_SRC_W = 1024;
 const ALIGN_W = 320;
 const ALIGN_GX = 28;
 const ALIGN_GY = 21;
 const ALIGN_MIN_OVERLAP = 30;
-const ALIGN_LOSS_PENALTY = 0.3;
-// 只調整指南針最不準的「左右轉向」(0)；手機的上下與傾斜來自重力感應，通常很準。
-const ALIGN_AXES = [0];
-const ALIGN_GRID_YAW = [-24, -20, -16, -12, -8, -4, 0, 4, 8, 12, 16, 20, 24];
-const ALIGN_GRID_TILT = [-6, -3, 0, 3, 6];
+// 失去重疊的代價必須不低於「有重疊但完全不像」（1 - 0 = 1），否則把照片推開反而比較划算，畫面會裂開。
+const ALIGN_LOSS_PENALTY = 1;
+// 重疊點數掉到原本的這個比例以下，就視為失去重疊。
+const ALIGN_KEEP_OVERLAP = 0.6;
+// 每張只和重疊最多的幾張比對，張數多時才不會太慢。
+const ALIGN_MAX_NEIGHBORS = 12;
+// 修正角依序為 左右、上下、傾斜（度）。感應器的角度大致可信，偏離越多代價越高，也不能超過上限。
+const ALIGN_AXES = [0, 1, 2];
+const ALIGN_LIMITS = [12, 4, 3];
+const ALIGN_SIGMA = [8, 3, 2];
+const ALIGN_PRIOR = 0.08;
+const ALIGN_GRID_YAW = [-12, -10, -8, -6, -4, -2, 0, 2, 4, 6, 8, 10, 12];
 const ALIGN_STEPS = [1.2, 0.6, 0.3, 0.15];
-const ALIGN_LIMIT = 30;
-const ALIGN_ROUNDS = 8;
+const ALIGN_ROUNDS = 6;
+// 鏡頭實際視角常和設定值不同，用照片內容試出最合的比例（1 = 設定值）。
+const SCALE_TRIES = [0.84, 0.88, 0.92, 0.96, 1, 1.04, 1.08, 1.12, 1.16];
+const SCALE_SAMPLE = 12;
+const SCALE_MIN_GAIN = 0.01;
 const NODE_X = Array.from({ length: ALIGN_GX }, (_, i) => -0.9 + (1.8 * i) / (ALIGN_GX - 1));
 const NODE_Y = Array.from({ length: ALIGN_GY }, (_, i) => -0.9 + (1.8 * i) / (ALIGN_GY - 1));
 
@@ -355,35 +365,31 @@ function itemCost(items, j, p) {
   const item = items[j];
   const pose = poseWith(item, p);
   let cost = 0;
-  for (const k of item.neighbors) {
+  let weight = 0;
+  for (const { k, n } of item.neighbors) {
     const other = items[k];
     const score = pairScore(item.grid, pose, other.gray, other.pose);
-    cost += score ? 1 - score.ncc : ALIGN_LOSS_PENALTY;
+    const lost = !score || score.n < n * ALIGN_KEEP_OVERLAP;
+    cost += n * (lost ? ALIGN_LOSS_PENALTY : 1 - score.ncc);
+    weight += n;
   }
-  return cost;
+  let prior = 0;
+  for (let axis = 0; axis < 3; axis += 1) prior += (p[axis] / ALIGN_SIGMA[axis]) ** 2;
+  return (weight ? cost / weight : 0) + ALIGN_PRIOR * prior;
 }
 
-// 第一輪先做粗略格點搜尋（避開局部最低點），之後每輪只做逐步縮小步長的微調。
+// 第一輪先做左右方向的粗略搜尋（避開局部最低點），之後每輪只做逐步縮小步長的微調。
 function refineItem(items, j, coarse) {
   const item = items[j];
-  const center = item.p.slice();
-  let p = center.slice();
+  let p = item.p.slice();
   let best = itemCost(items, j, p);
   if (coarse) {
-    const gridYaw = ALIGN_AXES.includes(0) ? ALIGN_GRID_YAW : [0];
-    const gridPitch = ALIGN_AXES.includes(1) ? ALIGN_GRID_TILT : [0];
-    const gridRoll = ALIGN_AXES.includes(2) ? ALIGN_GRID_TILT : [0];
-    for (const dy of gridYaw) {
-      for (const dp of gridPitch) {
-        for (const dr of gridRoll) {
-          const q = [center[0] + dy, center[1] + dp, center[2] + dr];
-          if (q.some((value) => Math.abs(value) > ALIGN_LIMIT)) continue;
-          const cost = itemCost(items, j, q);
-          if (cost < best - 1e-6) {
-            best = cost;
-            p = q;
-          }
-        }
+    for (const yaw of ALIGN_GRID_YAW) {
+      const q = [yaw, p[1], p[2]];
+      const cost = itemCost(items, j, q);
+      if (cost < best - 1e-6) {
+        best = cost;
+        p = q;
       }
     }
   }
@@ -394,7 +400,7 @@ function refineItem(items, j, coarse) {
         for (const sign of [1, -1]) {
           const q = p.slice();
           q[axis] += sign * step;
-          if (Math.abs(q[axis]) > ALIGN_LIMIT) continue;
+          if (Math.abs(q[axis]) > ALIGN_LIMITS[axis]) continue;
           const cost = itemCost(items, j, q);
           if (cost < best - 1e-6) {
             best = cost;
@@ -408,36 +414,71 @@ function refineItem(items, j, coarse) {
   }
   item.p = p;
   item.pose = poseWith(item, p);
+  return best;
 }
 
-function alignItems(items, onProgress) {
-  for (const item of items) item.neighbors = [];
-  for (let i = 0; i < items.length; i += 1) {
-    for (let k = i + 1; k < items.length; k += 1) {
-      if (angleBetween(items[i].base.f, items[k].base.f) < 85) {
-        items[i].neighbors.push(k);
-        items[k].neighbors.push(i);
-      }
-    }
-  }
-  // 每張照片的比對對象在開始時就固定下來；否則搜尋會為了「多一組有重疊的配對」而把照片推離正確位置。
-  for (const item of items) {
-    item.neighbors = item.neighbors.filter((k) => {
-      const other = items[k];
-      return pairScore(item.grid, item.pose, other.gray, other.pose) !== null;
+// 比對對象在開始時就固定，並記下原本的重疊點數；搜尋時才不會靠減少重疊來降低代價。
+function linkNeighbors(items) {
+  items.forEach((item, i) => {
+    const found = [];
+    items.forEach((other, k) => {
+      if (k === i || angleBetween(item.base.f, other.base.f) >= 85) return;
+      const score = pairScore(item.grid, item.pose, other.gray, other.pose);
+      if (score) found.push({ k, n: score.n });
     });
-  }
-  let anchor = 0;
-  items.forEach((item, index) => {
-    if (item.neighbors.length > items[anchor].neighbors.length) anchor = index;
+    item.neighbors = found.sort((a, b) => b.n - a.n).slice(0, ALIGN_MAX_NEIGHBORS);
   });
-  for (let round = 0; round < ALIGN_ROUNDS; round += 1) {
-    for (let j = 0; j < items.length; j += 1) {
-      if (j === anchor) continue;
-      onProgress?.(`對齊 ${j + 1}/${items.length}（第 ${round + 1} 輪）`);
-      refineItem(items, j, round === 0);
-    }
+}
+
+function scaledItems(items, scale) {
+  return items.map((item) => {
+    const base = { ...item.base, tanH: item.base.tanH * scale, tanV: item.base.tanV * scale };
+    return { ...item, base, p: [0, 0, 0], pose: poseWith({ base }, [0, 0, 0]), neighbors: [] };
+  });
+}
+
+// 取互相靠近的一小群照片，用不同視角比例各對齊一次，選整體最像的那個。
+function estimateScale(items) {
+  const center = items.reduce((a, b) => (b.neighbors.length > a.neighbors.length ? b : a));
+  const sample = [...items]
+    .sort((a, b) => angleBetween(center.base.f, a.base.f) - angleBetween(center.base.f, b.base.f))
+    .slice(0, SCALE_SAMPLE);
+  const costAt = (scale) => {
+    const trial = scaledItems(sample, scale);
+    linkNeighbors(trial);
+    for (let round = 0; round < 3; round += 1) trial.forEach((_, j) => refineItem(trial, j, round === 0));
+    return trial.reduce((sum, item, j) => sum + itemCost(trial, j, item.p), 0) / trial.length;
+  };
+  const neutral = costAt(1);
+  let best = { scale: 1, cost: neutral - SCALE_MIN_GAIN };
+  for (const scale of SCALE_TRIES) {
+    if (scale === 1) continue;
+    const cost = costAt(scale);
+    if (cost < best.cost) best = { scale, cost };
   }
+  return best.scale;
+}
+
+// 讓狀態文字有機會畫出來，張數多時畫面才不會像當掉。
+function yieldToUi() {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+async function alignItems(items, onProgress) {
+  linkNeighbors(items);
+  onProgress?.("估算鏡頭視角");
+  await yieldToUi();
+  const scale = estimateScale(items);
+  if (scale !== 1) {
+    scaledItems(items, scale).forEach((scaled, i) => Object.assign(items[i], scaled));
+    linkNeighbors(items);
+  }
+  for (let round = 0; round < ALIGN_ROUNDS; round += 1) {
+    onProgress?.(`第 ${round + 1}/${ALIGN_ROUNDS} 輪`);
+    await yieldToUi();
+    for (let j = 0; j < items.length; j += 1) refineItem(items, j, round === 0);
+  }
+  return scale;
 }
 
 function blurGray(img) {
@@ -676,7 +717,7 @@ async function buildPano(spotId, shots) {
   if (!items.length) throw new Error("no-basis");
   if (PANO_OPTIONS.align && items.length > 1) {
     setPanoStatus("對齊照片…");
-    alignItems(items, (text) => setPanoStatus(`對齊照片… ${text}`));
+    await alignItems(items, (text) => setPanoStatus(`對齊照片… ${text}`));
   }
   const meanLuma = items.reduce((sum, item) => sum + item.luma, 0) / items.length;
   for (const item of items) item.gain = panoClamp(meanLuma / Math.max(0.02, item.luma), 0.85, 1.18);
